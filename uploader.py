@@ -19,20 +19,33 @@ import fnmatch
 import io
 import logging
 import math
+import os
 import re
+import signal
 import sys
+import threading
 import time
 from collections import deque
+from concurrent.futures import (
+    FIRST_COMPLETED,
+    CancelledError,
+    ThreadPoolExecutor,
+    as_completed,
+    wait,
+)
 from datetime import datetime, timedelta
 from datetime import time as _dtime
 from pathlib import Path
 from typing import IO, Any
 
 import boto3
+import botocore.client
 import botocore.config
 import yaml
 
 args: argparse.Namespace
+CancelEvent = threading.Event
+CANCEL_EVENT: CancelEvent = threading.Event()
 
 # Constants
 ONE_K = 1024
@@ -113,9 +126,26 @@ def load_status_file(path: Path) -> StatusDict:
     Args:
         path: The path to the status file.
     """
+    # Try primary file
     if path.exists():
-        with path.open("r", encoding="utf-8") as f:
-            return yaml.safe_load(f) or {}
+        try:
+            with path.open("r", encoding="utf-8") as f:
+                loaded = yaml.safe_load(f) or {}
+                return loaded
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("Failed to read status file %s: %s", path, exc)
+
+    # Fallback to temp file if present
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    if tmp_path.exists():
+        try:
+            logging.info("Attempting to recover status from %s", tmp_path)
+            with tmp_path.open("r", encoding="utf-8") as f:
+                loaded = yaml.safe_load(f) or {}
+                return loaded
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("Failed to read temp status file %s: %s", tmp_path, exc)
+
     return {}
 
 
@@ -127,8 +157,17 @@ def save_status_file(status: StatusDict, path: Path) -> None:
         status: The status of the upload.
         path: The path to the status file.
     """
-    with path.open("w", encoding="utf-8") as f:
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    with tmp_path.open("w", encoding="utf-8") as f:
         yaml.safe_dump(status, f, sort_keys=False)
+        f.flush()
+        try:
+            os.fsync(f.fileno())
+        except OSError:
+            # Some filesystems may not support fsync; ignore
+            pass
+    # Atomic replace so either old or new file is intact
+    os.replace(tmp_path, path)
 
 
 def init_file_entry(status: StatusDict, file_name: str, size: int) -> None:
@@ -188,6 +227,7 @@ class ProgressTracker:
         self._history: deque[tuple[datetime, int]] = deque()
         # seed history so the first rate calculation is sane
         self._history.append((self.start_time, self.uploaded_bytes))
+        self._lock = threading.Lock()
 
     # ----------------------------- internals ------------------------------
 
@@ -204,21 +244,22 @@ class ProgressTracker:
         * the most recent RATE_CALCULATION_WINDOW_MINUTES.
         """
         now = datetime.now()
-        self._trim_history(now)
-
-        first_ts, first_bytes = self._history[0]
-        age = (now - first_ts).total_seconds()
-        if age == 0:  # pathological edge
-            return 0.0
-        bytes_delta = self.uploaded_bytes - first_bytes
-        return bytes_delta / age
+        with self._lock:
+            self._trim_history(now)
+            first_ts, first_bytes = self._history[0]
+            age = (now - first_ts).total_seconds()
+            if age == 0:  # pathological edge
+                return 0.0
+            bytes_delta = self.uploaded_bytes - first_bytes
+            return bytes_delta / age
 
     # ------------------------------ updates -------------------------------
 
     def update(self, delta: int) -> None:
         """Advance counters and record a history sample."""
-        self.uploaded_bytes += delta
-        self._history.append((datetime.now(), self.uploaded_bytes))
+        with self._lock:
+            self.uploaded_bytes += delta
+            self._history.append((datetime.now(), self.uploaded_bytes))
 
     # -------------------------- remaining time ----------------------------
 
@@ -331,6 +372,11 @@ def upload_large_file(
     status_file: Path,
     rate_limit_bytes_per_sec: int,
     unlimited_span: tuple[_dtime, _dtime] | None = None,
+    min_sleep_seconds: float = MIN_CHUNK_SLEEP_TIME_SECONDS,
+    no_throttle: bool = False,
+    throttle_debug: bool = False,
+    concurrency: int = 1,
+    cancel_event: CancelEvent | None = None,
 ) -> None:
     """
     Upload a large file to S3, streaming each part through a ThrottledReader
@@ -361,11 +407,11 @@ def upload_large_file(
         save_status_file(status, status_file)
 
     upload_id = entry["upload_id"]
+    parts_to_upload = [n for n in range(1, part_count + 1) if n not in uploaded_parts]
+    status_lock = threading.Lock()
 
-    for part_number in range(1, part_count + 1):
-        if part_number in uploaded_parts:
-            continue
-
+    def _upload_one(part_number: int) -> None:
+        nonlocal file_uploaded
         offset = (part_number - 1) * MULTIPART_PART_SIZE
         part_size = min(MULTIPART_PART_SIZE, size - offset)
         currently_in_unlimited_span = is_in_unlimited_span(unlimited_span)
@@ -373,16 +419,17 @@ def upload_large_file(
             time.sleep(0.1)
             etag = f"dry-run-etag-{part_number}"
         else:
-            with path.open("rb") as f:
+            with path.open("rb", buffering=4 * ONE_M) as f:
                 f.seek(offset)
-                # buffer in 4 MiB windows so ThrottledReader can sleep frequently
-                buffered = io.BufferedReader(f, buffer_size=4 * ONE_M)
-                # enforce both rate and max-bytes for this part
                 reader = ThrottledReader(
-                    buffered,
+                    f,
                     max_bytes=part_size,
                     rate_limit_bytes_per_sec=rate_limit_bytes_per_sec,
                     in_unlimited_span=currently_in_unlimited_span,
+                    min_sleep_seconds=min_sleep_seconds,
+                    no_throttle=no_throttle,
+                    debug_throttle=throttle_debug,
+                    cancel_event=cancel_event,
                 )
                 resp = s3_client.upload_part(
                     Bucket=bucket,
@@ -395,21 +442,55 @@ def upload_large_file(
                 )
                 etag = resp["ETag"]
 
-        entry["parts"][part_number] = etag
-        file_uploaded += part_size
-        entry["uploaded_bytes"] = file_uploaded
-        save_status_file(status, status_file)
+        with status_lock:
+            entry["parts"][part_number] = etag
+            file_uploaded_local = entry.get("uploaded_bytes", 0) + part_size
+            entry["uploaded_bytes"] = file_uploaded_local
+            save_status_file(status, status_file)
+            progress.update(part_size)
 
-        progress.update(part_size)
         log_file_progress(
             file_name,
-            file_uploaded,
+            file_uploaded_local,
             size,
             progress,
             part_number,
             part_count,
             currently_in_unlimited_span,
         )
+
+    if parts_to_upload:
+        workers = max(1, int(concurrency))
+        logging.info(
+            "Uploading %d parts with concurrency=%d", len(parts_to_upload), workers
+        )
+        executor = ThreadPoolExecutor(max_workers=workers)
+        try:
+            futures = [executor.submit(_upload_one, n) for n in parts_to_upload]
+            pending = set(futures)
+            while pending:
+                # Interrupt quickly on cancellation
+                if cancel_event is not None and cancel_event.is_set():
+                    for f in pending:
+                        f.cancel()
+                    try:
+                        s3_client.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    # Do not block here, raise to unwind
+                    executor.shutdown(wait=False, cancel_futures=True)
+                    raise UploadCancelled("Cancelled")
+
+                done, pending = wait(pending, timeout=0.5)
+                for d in done:
+                    # Propagate exceptions early
+                    d.result()
+        finally:
+            # Ensure threads are reclaimed
+            try:
+                executor.shutdown(wait=True, cancel_futures=True)
+            except Exception:  # noqa: BLE001
+                pass
 
     if dry_run:
         logging.debug(f"Complete multipart upload for {file_name}")
@@ -594,6 +675,25 @@ def summarize_plan(
 # ------------------------------------------------------------------------------
 
 
+def _install_signal_handlers(cancel_event: CancelEvent) -> None:
+    def _on_signal(signum, frame) -> None:  # type: ignore[no-untyped-def]
+        logging.warning("Signal %s received, cancelling...", signum)
+        cancel_event.set()
+        # Cooperative cancellation: do not raise here, let loops exit
+
+    signals_to_handle = [signal.SIGINT, signal.SIGTERM]
+    # Windows console break support
+    sigbreak = getattr(signal, "SIGBREAK", None)
+    if sigbreak is not None:
+        signals_to_handle.append(sigbreak)
+
+    for sig in signals_to_handle:
+        try:
+            signal.signal(sig, _on_signal)
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def main() -> None:
     """
     Main function.
@@ -672,13 +772,58 @@ def main() -> None:
         help="Disable throttling during this time window, "
         "e.g., 07:00-22:45 or 22:45-07:00",
     )
+    parser.add_argument(
+        "--min-sleep",
+        type=float,
+        default=MIN_CHUNK_SLEEP_TIME_SECONDS,
+        metavar="SECONDS",
+        help="Minimum sleep per read in seconds. Set 0 to disable base sleep.",
+    )
+    parser.add_argument(
+        "--no-throttle",
+        action="store_true",
+        help="Disable throttling entirely.",
+    )
+    parser.add_argument(
+        "--throttle-debug",
+        action="store_true",
+        help="Emit periodic throttling internals at DEBUG level.",
+    )
+    parser.add_argument(
+        "--concurrency",
+        type=int,
+        default=4,
+        metavar="N",
+        help="Number of parts to upload in parallel (multipart only).",
+    )
+    parser.add_argument(
+        "--accelerate",
+        action="store_true",
+        help="Use S3 Transfer Acceleration endpoint (bucket must have it enabled).",
+    )
+    parser.add_argument(
+        "--dualstack",
+        action="store_true",
+        help="Use S3 dualstack (IPv6) endpoint.",
+    )
+    parser.add_argument(
+        "--max-pool-connections",
+        type=int,
+        default=64,
+        metavar="N",
+        help="Max HTTP connections in the botocore pool.",
+    )
 
     # Parse arguments
     args = parser.parse_args()
     configure_logging(args.log_level, args.dry_run)
+    _install_signal_handlers(CANCEL_EVENT)
 
     # Handle the ‑L/‑‑limit value (MiB/s) argument
-    if args.limit is None:
+    if args.no_throttle:
+        rate_limit_bps = UNLIMITED_RATE_BYTES_PER_SEC
+        logging.info("Throttling disabled")
+    elif args.limit is None:
         # User did not pass -L/--limit
         rate_limit_bps = DEFAULT_RATE_LIMIT_BYTES_PER_SEC
         logging.warning(
@@ -686,11 +831,22 @@ def main() -> None:
         )
     else:
         # User supplied a value
-        if args.limit <= 0:
-            logging.error("Bandwidth limit must be positive")
+        if args.limit < 0:
+            logging.error("Bandwidth limit must be non-negative")
             sys.exit(2)
-        rate_limit_bps = int(args.limit * ONE_M)
-    logging.info(f"Bandwidth limit: {rate_limit_bps / ONE_M} MiB/s")
+        if args.limit == 0:
+            # Treat 0 as an alias for no throttling
+            rate_limit_bps = UNLIMITED_RATE_BYTES_PER_SEC
+            args.no_throttle = True
+            logging.info("Limit set to 0 MiB/s, throttling disabled")
+        else:
+            rate_limit_bps = int(args.limit * ONE_M)
+    logging.info(
+        "Throttle config: limit=%.2f MiB/s, min-sleep=%.3fs, no-throttle=%s",
+        rate_limit_bps / ONE_M,
+        args.min_sleep,
+        args.no_throttle,
+    )
 
     # Parse (optional) unlimited‑span
     unlimited_span: tuple[_dtime, _dtime] | None = None
@@ -741,6 +897,11 @@ def main() -> None:
         },
         connect_timeout=10,  # seconds
         read_timeout=60,
+        max_pool_connections=args.max_pool_connections,
+        s3={
+            "use_accelerate_endpoint": args.accelerate,
+            "use_dualstack_endpoint": args.dualstack,
+        },
     )
 
     s3_client = boto3.client("s3", config=config)
@@ -817,7 +978,16 @@ def main() -> None:
                     status_file_path,
                     rate_limit_bytes_per_sec=rate_limit_bps,
                     unlimited_span=unlimited_span,
+                    min_sleep_seconds=args.min_sleep,
+                    no_throttle=args.no_throttle,
+                    throttle_debug=args.throttle_debug,
+                    concurrency=args.concurrency,
+                    cancel_event=CANCEL_EVENT,
                 )
+        except UploadCancelled:
+            logging.warning("Cancelled by user")
+            save_status_file(status, status_file_path)
+            return
         except Exception:  # noqa: BLE001
             logging.exception(f"Upload failed for {file_name}, will retry on next run")
             save_status_file(status, status_file_path)
@@ -841,6 +1011,10 @@ class ThrottledReader:
         max_bytes: int,
         rate_limit_bytes_per_sec: int,
         in_unlimited_span: bool,
+        min_sleep_seconds: float = MIN_CHUNK_SLEEP_TIME_SECONDS,
+        no_throttle: bool = False,
+        debug_throttle: bool = False,
+        cancel_event: CancelEvent | None = None,
     ) -> None:
         self.fp = fp
         self.start_offset = fp.tell()
@@ -851,10 +1025,17 @@ class ThrottledReader:
         self.bytes_sent = 0
         self.when_started = time.perf_counter()
         self.in_unlimited_span: bool = in_unlimited_span
+        self.min_sleep_seconds: float = max(0.0, float(min_sleep_seconds))
+        self.no_throttle: bool = bool(no_throttle)
+        self.debug_throttle: bool = bool(debug_throttle)
+        self._last_debug_log_ts = time.perf_counter()
+        self.cancel_event = cancel_event
 
     # ------------------------------------------------------------------ reading
 
     def read(self, size: int = -1) -> bytes:
+        if self.cancel_event is not None and self.cancel_event.is_set():
+            raise UploadCancelled("Cancelled")
         if self.max_bytes is not None:
             size = min(size if size > 0 else self.max_bytes, self.max_bytes - self.pos)
 
@@ -866,19 +1047,29 @@ class ThrottledReader:
         self.pos += chunk_len
 
         # Throttling
-        # We need to sleep for at least a short time, to avoid network
-        # problems for other users
-        if self.in_unlimited_span:
-            # Inside unlimited window, nominal throttling
-            time.sleep(MIN_CHUNK_SLEEP_TIME_SECONDS)
+        # No sleeping when throttling is disabled or within an unlimited span
+        if self.no_throttle or self.in_unlimited_span:
             return chunk
 
         # Normal throttling path
         self.bytes_sent += chunk_len
         elapsed = time.perf_counter() - self.when_started
         expected = self.bytes_sent / self.rate_limit_bytes_per_sec
-        sleep_time = max(MIN_CHUNK_SLEEP_TIME_SECONDS, expected - elapsed)
-        time.sleep(sleep_time)
+        sleep_time = max(self.min_sleep_seconds, expected - elapsed)
+        if self.debug_throttle and logging.getLogger().isEnabledFor(logging.DEBUG):
+            now_perf = time.perf_counter()
+            if now_perf - self._last_debug_log_ts >= 1.0:
+                logging.debug(
+                    "throttle: chunk=%dB, elapsed=%.3fs, expected=%.3fs, sleep=%.3fs, bytes_sent=%d",
+                    chunk_len,
+                    elapsed,
+                    expected,
+                    sleep_time,
+                    self.bytes_sent,
+                )
+                self._last_debug_log_ts = now_perf
+        if sleep_time > 0:
+            time.sleep(sleep_time)
         return chunk
 
     # ------------------------------------------------------------------ seeking
@@ -931,6 +1122,10 @@ def _parse_time_span(spec: str) -> tuple[_dtime, _dtime]:
     if not all(0 <= h < 24 for h in (h1, h2)) or not all(0 <= m < 60 for m in (m1, m2)):
         raise ValueError("Hour must be 00‑23 and minute 00‑59")
     return _dtime(hour=h1, minute=m1), _dtime(hour=h2, minute=m2)
+
+
+class UploadCancelled(Exception):
+    pass
 
 
 if __name__ == "__main__":
